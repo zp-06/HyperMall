@@ -30,7 +30,7 @@ public class ItemClientFallback implements FallbackFactory<ItemClient> {
             }
 
             @Override
-            public void refundStock(List<OrderDetailDTO> items) {
+            public void refundStock(Long orderId, List<OrderDetailDTO> items) {
                 // 库存回补失败会导致取消订单后库存不恢复，需要抛出异常触发全局事务回滚
                 throw new BizIllegalException(cause);
             }

@@ -151,8 +151,8 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order> implements
         List<OrderDetailDTO> refundItems = details.stream()
                 .map(d -> new OrderDetailDTO().setItemId(d.getItemId()).setNum(d.getNum()))
                 .collect(Collectors.toList());
-        // 5.调用商品服务回复库存
-        itemClient.refundStock(refundItems);
+        // 5.调用商品服务回复库存（携带orderId：商品侧以 orderId+itemId 唯一键做幂等，重复调用只回补一次）
+        itemClient.refundStock(orderId, refundItems);
     }
 
     private List<OrderDetail> buildDetails(Long orderId, List<ItemDTO> items, Map<Long, Integer> numMap) {

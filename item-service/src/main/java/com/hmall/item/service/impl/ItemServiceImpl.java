@@ -12,7 +12,9 @@ import com.hmall.item.domain.dto.ItemDTO;
 import com.hmall.item.domain.dto.ItemEsMessage;
 import com.hmall.item.domain.dto.OrderDetailDTO;
 import com.hmall.item.domain.po.Item;
+import com.hmall.item.domain.po.StockRollbackRecord;
 import com.hmall.item.mapper.ItemMapper;
+import com.hmall.item.mapper.StockRollbackRecordMapper;
 import com.hmall.item.service.IItemService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -21,12 +23,14 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -58,6 +62,9 @@ public class ItemServiceImpl extends ServiceImpl<ItemMapper, Item> implements II
 
     /** MQ消息发送：商品变更后发送消息，由消费者异步同步ES（解耦，ES故障不影响主流程） */
     private final RabbitTemplate rabbitTemplate;
+
+    /** 库存回滚流水（幂等控制） */
+    private final StockRollbackRecordMapper rollbackMapper;
 
     /** 释放锁的Lua脚本：值仍等于自己的token才删除，防止误删其他线程新获取的锁 */
     private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
@@ -198,18 +205,35 @@ public class ItemServiceImpl extends ServiceImpl<ItemMapper, Item> implements II
     }
 
     @Override
-    public void refundStock(List<OrderDetailDTO> items) {
-        // 逐条把库存加回（取消订单/退货场景），返回影响行数为 0 说明商品不存在
+    @Transactional(rollbackFor = Exception.class)
+    public void refundStock(Long orderId, List<OrderDetailDTO> items) {
+        // 1.同一订单同一商品可能有多行明细，先按 itemId 合并数量（唯一键是 order_id + item_id）
+        Map<Long, Integer> numMap = new LinkedHashMap<>();
         for (OrderDetailDTO item : items) {
-            int rows = baseMapper.refundStock(item);
+            numMap.merge(item.getItemId(), item.getNum(), Integer::sum);
+        }
+        // 2.逐商品"插流水 + 加库存"：INSERT IGNORE 命中唯一键说明该订单该商品已回滚过，直接跳过
+        List<Long> refundedItemIds = new ArrayList<>(numMap.size());
+        for (Map.Entry<Long, Integer> entry : numMap.entrySet()) {
+            Long itemId = entry.getKey();
+            Integer num = entry.getValue();
+            StockRollbackRecord record = new StockRollbackRecord()
+                    .setOrderId(orderId).setItemId(itemId).setNum(num);
+            int inserted = rollbackMapper.insertIgnore(record);
+            if (inserted == 0) {
+                log.info("库存已回滚过，跳过重复回补：orderId={}, itemId={}", orderId, itemId);
+                continue;
+            }
+            int rows = baseMapper.refundStock(new OrderDetailDTO().setItemId(itemId).setNum(num));
             if (rows == 0) {
+                // 商品不存在：抛出异常回滚整个事务（刚插入的流水一并撤销，后续可重试）
                 throw new BizIllegalException("商品不存在！");
             }
+            refundedItemIds.add(itemId);
         }
-        // 库存恢复成功后删除缓存，保证下次读取到最新库存
-        items.forEach(detail -> deleteCache(detail.getItemId()));
-        // 库存变化发送MQ消息，消费者异步同步ES（失败不影响主流程）
-        items.forEach(detail -> sendEsSyncMessage(ItemEsConstants.ES_OP_STOCK, detail.getItemId()));
+        // 3.仅对真正回补过的商品删除缓存 + 发送ES同步消息
+        refundedItemIds.forEach(detail -> deleteCache(detail));
+        refundedItemIds.forEach(detail -> sendEsSyncMessage(ItemEsConstants.ES_OP_STOCK, detail));
     }
 
     @Override
