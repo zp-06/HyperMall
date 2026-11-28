@@ -83,9 +83,10 @@ public class ItemController {
         itemService.deductStock(items);
     }
 
-    @ApiOperation("批量回复库存")
+    @ApiOperation("批量回复库存（幂等：按订单ID + 商品ID 保证只回补一次）")
     @PutMapping("/stock/refund")
-    public void refundStock(@RequestBody List<OrderDetailDTO> items){
-        itemService.refundStock(items);
+    public void refundStock(@RequestParam("orderId") Long orderId,
+                            @RequestBody List<OrderDetailDTO> items){
+        itemService.refundStock(orderId, items);
     }
 }

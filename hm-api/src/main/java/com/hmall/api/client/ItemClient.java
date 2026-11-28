@@ -20,5 +20,5 @@ public interface ItemClient {
     void deductStock(@RequestBody List<OrderDetailDTO> details);
 
     @PutMapping("/items/stock/refund")
-    void refundStock(@RequestBody List<OrderDetailDTO> details);
+    void refundStock(@RequestParam("orderId") Long orderId, @RequestBody List<OrderDetailDTO> details);
 }

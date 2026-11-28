@@ -15,10 +15,12 @@ public interface IItemService extends IService<Item> {
     void deductStock(List<OrderDetailDTO> items);
 
     /**
-     * 回复库存（取消订单、退回商品时调用）
+     * 幂等回补库存（取消订单、退回商品时调用）
+     * 以 orderId + itemId 作为幂等键写入库存回滚流水表，重复调用只回补一次
+     * @param orderId 业务订单ID（幂等键）
      * @param items 商品id与数量的集合
      */
-    void refundStock(List<OrderDetailDTO> items);
+    void refundStock(Long orderId, List<OrderDetailDTO> items);
 
     List<ItemDTO> queryItemByIds(Collection<Long> ids);
 

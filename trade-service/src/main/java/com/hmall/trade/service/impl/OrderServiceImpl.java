@@ -1,5 +1,6 @@
 package com.hmall.trade.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmall.api.client.CartClient;
 import com.hmall.api.client.ItemClient;
@@ -16,6 +17,7 @@ import com.hmall.trade.service.IOrderDetailService;
 import com.hmall.trade.service.IOrderService;
 import io.seata.spring.annotation.GlobalTransactional;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.stereotype.Service;
@@ -32,6 +34,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /** 服务实现类 */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order> implements IOrderService {
@@ -132,27 +135,39 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order> implements
     @Override
     @GlobalTransactional
     public void  cancelOrder(Long orderId) {
-        // 1.查询订单
+        // 1.查询订单，不存在直接返回
         Order old = getById(orderId);
-        // 2.判断订单状态：只有未付款（状态1）才能取消，其它状态直接放弃
-        if (old == null || old.getStatus() != 1) {
+        if (old == null) {
             return;
         }
-        // 3.更新订单状态为交易取消、订单关闭（状态5），并记录关闭时间
-        Order order = new Order();
-        order.setId(orderId);
-        order.setStatus(5);
-        order.setCloseTime(LocalDateTime.now());
-        updateById(order);
-        // 4.查询该订单的明细，构造商品id与数量的集合
+        // 2.第一道防线：原子条件更新，只有"待支付(1)"才能关闭
+        //   UPDATE ... SET status=5, close_time=? WHERE id=? AND status=1
+        //   并发/重复消息下只有一个线程能改成功（影响行数=1），其余影响行数=0
+        boolean closed = update(new LambdaUpdateWrapper<Order>()
+                .eq(Order::getId, orderId)
+                .eq(Order::getStatus, 1)
+                .set(Order::getStatus, 5)
+                .set(Order::getCloseTime, LocalDateTime.now()));
+        if (!closed) {
+            // 2.1 本次没抢到状态变更：确认当前状态
+            Order current = getById(orderId);
+            if (current == null || current.getStatus() != 5) {
+                // 已支付(2)等其它状态：不需要回补库存，直接返回
+                return;
+            }
+            // 2.2 已是"已关闭(5)"：可能上次关闭成功后回补库存失败（调用超时 / Seata 降级等），
+            //     这里继续走幂等回补，不能直接 return，否则库存永久不恢复
+            log.info("订单已关闭，继续执行幂等回补库存：orderId={}", orderId);
+        }
+        // 3.第二道防线：查询订单明细，调用商品服务回补库存
+        //   商品侧以 orderId+itemId 唯一键做幂等，重复调用只回补一次（防重复加库存）
         List<OrderDetail> details = detailService.lambdaQuery()
                 .eq(OrderDetail::getOrderId, orderId)
                 .list();
         List<OrderDetailDTO> refundItems = details.stream()
                 .map(d -> new OrderDetailDTO().setItemId(d.getItemId()).setNum(d.getNum()))
                 .collect(Collectors.toList());
-        // 5.调用商品服务回复库存
-        itemClient.refundStock(refundItems);
+        itemClient.refundStock(orderId, refundItems);
     }
 
     private List<OrderDetail> buildDetails(Long orderId, List<ItemDTO> items, Map<Long, Integer> numMap) {
